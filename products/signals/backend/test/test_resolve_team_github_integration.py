@@ -1,6 +1,7 @@
 import datetime
 
 import pytest
+from unittest.mock import patch
 
 from django.utils import timezone
 
@@ -10,7 +11,13 @@ from posthog.models.organization import OrganizationMembership
 from posthog.models.user_integration import UserGitHubIntegration, UserIntegration
 from posthog.sync import database_sync_to_async
 
-from products.signals.backend.report_generation.select_repo import resolve_team_github_integration, select_repository
+from products.signals.backend.models import SignalReport, SignalReportArtefact
+from products.signals.backend.report_generation.select_repo import (
+    RepoSelectionResult,
+    implicit_repository_for_report_action,
+    resolve_team_github_integration,
+    select_repository,
+)
 from products.tasks.backend.facade import api as tasks_facade
 
 
@@ -383,3 +390,79 @@ def test_prefers_oldest_among_same_account_type(organization, team):
 
     assert isinstance(resolved, GitHubIntegration)
     assert resolved.integration.id == older.id
+
+
+_TWO_REPOS = [
+    {"full_name": "Acme/Web", "name": "Web", "id": 1},
+    {"full_name": "Acme/Api", "name": "Api", "id": 2},
+]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "repository_cache,message,expected",
+    [
+        # single connected repo → picked directly (lowercased); unblocks single-repo self-driving teams
+        ([{"full_name": "Acme/Web", "name": "Web", "id": 1}], "", "acme/web"),
+        # no integration at all → no repo
+        (None, "fix acme/web", None),
+        # multiple repos with an explicit owner/repo in the message → that repo
+        (_TWO_REPOS, "please fix Acme/Api today", "acme/api"),
+        # multiple repos, no explicit mention → repo-less (no agentic discovery)
+        (_TWO_REPOS, "fix the bug", None),
+    ],
+)
+def test_cascade_select_repository(team, repository_cache, message, expected):
+    if repository_cache is not None:
+        _create_team_integration(team, repository_cache=repository_cache)
+
+    assert tasks_facade.cascade_select_repository(team.id, None, message) == expected
+
+
+@pytest.mark.django_db
+def test_cascade_reads_cache_only_without_syncing(team):
+    # The cascade must never trigger a live GitHub sync on the request path: an unsynced cache
+    # (repository_cache_updated_at is null) is still read as-is. Without the cache-only read,
+    # list_all_cached_repositories would attempt a network sync here and resolve nothing in tests.
+    _create_team_integration(
+        team, repository_cache=[{"full_name": "Acme/Web", "name": "Web", "id": 1}], cache_synced=False
+    )
+
+    assert tasks_facade.cascade_select_repository(team.id, None, "") == "acme/web"
+
+
+def _write_repo_selection(report: SignalReport, repository: str | None) -> None:
+    SignalReportArtefact.objects.create(
+        team=report.team,
+        report=report,
+        type=SignalReportArtefact.ArtefactType.REPO_SELECTION,
+        content=RepoSelectionResult(repository=repository, reason="test").model_dump_json(),
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("persisted,expected", [("acme/web", "acme/web"), (None, None)])
+def test_implicit_repo_reuses_persisted_selection(team, persisted, expected):
+    # An existing repo_selection artefact is honored as-is — including a scout's explicit NO_REPO
+    # (persisted repository=None), which must not be overridden by the cascade.
+    report = SignalReport.objects.create(team=team)
+    _write_repo_selection(report, persisted)
+
+    with patch("products.tasks.backend.facade.api.cascade_select_repository") as mock_cascade:
+        result = implicit_repository_for_report_action(team.id, None, str(report.id), "irrelevant")
+
+    assert result == expected
+    mock_cascade.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_implicit_repo_cascades_when_no_artefact(team):
+    report = SignalReport.objects.create(team=team)
+
+    with patch(
+        "products.tasks.backend.facade.api.cascade_select_repository", return_value="picked/repo"
+    ) as mock_cascade:
+        result = implicit_repository_for_report_action(team.id, 7, str(report.id), "some prompt")
+
+    assert result == "picked/repo"
+    mock_cascade.assert_called_once_with(team.id, 7, "some prompt")
