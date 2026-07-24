@@ -297,6 +297,16 @@ class TestConsolidateDags(BaseTest):
         self.assertIn("edges to drop as redundant (only dropped nodes): 1", output)
         self.assertIn("edges to re-point: 1, edges to drop: 1", output)
 
+    def test_verbose_lists_query_names(self):
+        # --verbose is how an operator confirms *which* queries move before committing to --apply
+        # on live data, so the per-name listing has to actually appear behind the flag.
+        DAG.get_or_create_default(self.team)
+        source = DAG.objects.create(team=self.team, name="posthog_team")
+        self._node(source, self._query("only_in_source", "SELECT 1"))
+
+        self.assertNotIn("only_in_source", self._run())
+        self.assertIn("move (in dependency order): only_in_source", self._run("--verbose"))
+
     def test_conflicting_freshness_targets_flagged(self):
         # Same query in two DAGs with different declared cadences: only one node survives the merge,
         # so the dry run must surface both copies for a human to pick the winner.
@@ -400,20 +410,24 @@ class TestConsolidateDags(BaseTest):
 
         self.assertTrue(DAG.objects.filter(id=source.id).exists())
 
-    def test_query_in_two_source_dags_lands_exactly_once(self):
+    @parameterized.expand([("two_sources", 2), ("three_sources", 3)])
+    def test_query_in_several_source_dags_lands_exactly_once(self, _name: str, source_count: int):
+        # `saved_query_unique_within_team_dag` means the query can only land once: the first source
+        # moves it, every later one must drop. Three sources exercises a drop against a target that
+        # already holds the node, which two sources never reaches.
         target = DAG.get_or_create_default(self.team)
-        shared = self._query("thrice", "SELECT 1")
-        dag_a = DAG.objects.create(team=self.team, name="dag_a")
-        dag_b = DAG.objects.create(team=self.team, name="dag_b")
-        self._node(dag_a, shared)
-        self._node(dag_b, shared)
+        shared = self._query("shared_everywhere", "SELECT 1")
+        sources = [DAG.objects.create(team=self.team, name=f"dag_{i}") for i in range(source_count)]
+        for source in sources:
+            self._node(source, shared)
 
         with _temporal_boundary():
-            self._run(apply=True)
+            output = self._run(apply=True)
 
-        self.assertFalse(DAG.objects.filter(id__in=[dag_a.id, dag_b.id]).exists())
+        self.assertFalse(DAG.objects.filter(id__in=[dag.id for dag in sources]).exists())
         self.assertEqual(Node.objects.filter(saved_query=shared).count(), 1)
         self.assertTrue(Node.objects.filter(dag=target, saved_query=shared).exists())
+        self.assertIn(f"moved: 1, dropped: {source_count - 1}", output)
 
     @parameterized.expand(
         [
