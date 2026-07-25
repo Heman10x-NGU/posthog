@@ -297,6 +297,25 @@ class TestConsolidateDags(BaseTest):
         self.assertIn("edges to drop as redundant (only dropped nodes): 1", output)
         self.assertIn("edges to re-point: 1, edges to drop: 1", output)
 
+    def test_duplicate_is_kept_when_the_claiming_dag_failed_to_move_it(self):
+        # dag_a claims the shared query for MOVE and dag_b's copy is planned as a DROP. If dag_a's
+        # move fails, dag_b's node is the last place that query's declared target exists — dropping
+        # it and deleting dag_b would destroy the intent with only a "dropped duplicate" line.
+        DAG.get_or_create_default(self.team)
+        dag_a = DAG.objects.create(team=self.team, name="dag_a")
+        dag_b = DAG.objects.create(team=self.team, name="dag_b")
+        shared = self._query("shared_mv", "SELECT * FROM nonexistent_table_xyz")
+        self._node(dag_a, shared)
+        self._node(dag_b, shared)
+
+        with _temporal_boundary():
+            with self.assertRaisesRegex(CommandError, "incomplete"):
+                self._run(apply=True)
+
+        # dag_a could not move it, so dag_b's copy is the last node the query has anywhere
+        self.assertTrue(DAG.objects.filter(id=dag_b.id).exists())
+        self.assertTrue(Node.objects.filter(dag=dag_b, saved_query=shared).exists())
+
     def test_dag_default_cadence_seeds_a_moved_node_with_no_interval(self):
         # A query only ever scheduled by its DAG's default cadence has no interval of its own. The
         # finalize nulls every interval and then reconciles, so with no DAG-level fallback the moved

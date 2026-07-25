@@ -494,16 +494,25 @@ class Command(BaseCommand):
                 self._carry_declared_target(node, item.declared_target, item.saved_query.name)
             moved_sq_ids.append(str(item.saved_query.id))
             self.stdout.write(f"    moved {item.saved_query.name}")
+        orphaned_drops: list[str] = []
         for drop in plan.drops:
             node = Node.objects.filter(dag=target, saved_query_id=drop.saved_query_id).first()
-            if node is not None:
-                self._carry_declared_target(node, drop.declared_target, drop.name)
+            if node is None:
+                # The plan expected an earlier source DAG to have moved this query in. It did not,
+                # so the copy about to be cascaded away is the only place its declared target
+                # exists. Keep this DAG instead of destroying intent a re-run could still carry.
+                orphaned_drops.append(drop.name)
+                self.stderr.write(f"    NOT dropping {drop.name}: its query never reached the target")
+                continue
+            self._carry_declared_target(node, drop.declared_target, drop.name)
             self.stdout.write(f"    dropped duplicate {drop.name}")
 
         if failed_moves:
             # The successful moves are now duplicates a re-run classifies as DROP; deleting the DAG
             # here would destroy the only node of every query that failed to move.
             return f"{len(failed_moves)} move(s) failed ({', '.join(failed_moves)})"
+        if orphaned_drops:
+            return f"{len(orphaned_drops)} duplicate(s) never reached the target ({', '.join(orphaned_drops)})"
 
         if not self._teardown_execute_dag_schedules(temporal, str(plan.dag.id)):
             return "execute-dag schedule teardown failed; DAG kept so a re-run can retry it"
