@@ -22533,6 +22533,13 @@ export namespace Schemas {
       note_appended: boolean;
       /** Whether the report's suggested reviewers were replaced. */
       reviewers_set: boolean;
+      /** True when the safety judge flagged the rewritten title/summary as unsafe: the content rewrite was dropped (the existing prose stays), so it is not in `updated_fields`. Note/reviewer edits in the same call still apply. */
+      content_safety_suppressed: boolean;
+      /**
+         * When the safety judge suppressed the content rewrite, why; null when the rewrite was safe.
+         * @nullable
+         */
+      safety_explanation: string | null;
     }
 
     export type EffectiveMembershipLevelEnum = typeof EffectiveMembershipLevelEnum[keyof typeof EffectiveMembershipLevelEnum];

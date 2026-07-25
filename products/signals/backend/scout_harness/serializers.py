@@ -972,6 +972,17 @@ class EditReportResponseSerializer(serializers.Serializer):
     )
     note_appended = serializers.BooleanField(help_text="Whether a note artefact was appended.")
     reviewers_set = serializers.BooleanField(help_text="Whether the report's suggested reviewers were replaced.")
+    content_safety_suppressed = serializers.BooleanField(
+        help_text=(
+            "True when the safety judge flagged the rewritten title/summary as unsafe: the content rewrite "
+            "was dropped (the existing prose stays), so it is not in `updated_fields`. Note/reviewer edits "
+            "in the same call still apply."
+        )
+    )
+    safety_explanation = serializers.CharField(
+        allow_null=True,
+        help_text="When the safety judge suppressed the content rewrite, why; null when the rewrite was safe.",
+    )
 
 
 # --- Project profile ------------------------------------------------------

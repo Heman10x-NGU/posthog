@@ -3,9 +3,12 @@
 Where `emit.py` forwards a weak signal through `emit_signal()` and lets the pipeline decide, these
 tools let an opted-in scout author or edit a full `SignalReport` directly. They are thin harness
 adapters: input validation + the shared preflight gates + attribution, then calls into the sanctioned
-`scout_report/` service (`judge_scout_report` + `create_scout_report` for emit; `update_scout_report` /
-`append_report_note` for edit). The tool never touches `SignalReport` or the embeddings pipeline itself
-— that boundary lives in the service (see `scout_harness/AGENTS.md`).
+`scout_report/` service (`judge_scout_report` + `create_scout_report` for emit;
+`judge_report_content_safety` + `update_scout_report` / `append_report_note` for edit). Both channels
+run the prompt-injection safety judge on the title/summary before it is persisted — an unsafe emit is
+born SUPPRESSED, an unsafe edit drops the content rewrite (the existing prose stays). The tool never
+touches `SignalReport` or the embeddings pipeline itself — that boundary lives in the service (see
+`scout_harness/AGENTS.md`).
 
 Opt-in is by `allowed_tools`: a scout gets these only if its skill lists `emit_report` / `edit_report`,
 intersected with what `tools/__init__.py` re-exports.
@@ -40,6 +43,7 @@ from products.signals.backend.artefact_schemas import (
     ActionabilityChoice,
     Priority,
     PriorityAssessment,
+    SafetyJudgment,
     SuggestedReviewerEntry,
     SuggestedReviewers,
 )
@@ -70,7 +74,11 @@ from products.signals.backend.scout_report import (
     set_scout_report_reviewers,
     update_scout_report,
 )
-from products.signals.backend.scout_report.judge import ScoutReportJudgement, judge_scout_report
+from products.signals.backend.scout_report.judge import (
+    ScoutReportJudgement,
+    judge_report_content_safety,
+    judge_scout_report,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +154,12 @@ class EditReportResult:
     # note/reviewer-only edit) — telemetry-only, so the edited lifecycle event can classify the report
     # (`_report_classification_props`) even when the edit didn't touch the title.
     report_title: str | None = None
+    # Set when the safety judge flagged the rewritten title/summary as unsafe: the content rewrite is
+    # dropped (the existing, already-judged prose stays), so `updated_fields` won't include the
+    # suppressed field. `safety_explanation` carries the judge's reason so the scout learns why its
+    # rewrite didn't take rather than silently seeing no change.
+    content_safety_suppressed: bool = False
+    safety_explanation: str | None = None
 
 
 def _surfaced(status: SignalReport.Status) -> bool:
@@ -706,6 +720,12 @@ def _capture_report_edited(
     report's effective title after the edit — so a note-only append to a self-improvement report still
     classifies correctly. Best-effort; never fails the edit. Accesses `team.organization` — call on a sync
     thread. Returns the customer-facing fan-out payload for the caller to forward."""
+    # Never carry safety-suppressed prose on the event: an unsafe rewrite was dropped (not applied), so
+    # forwarding it here would push it back into the team's own event stream (and any CDP destination
+    # templating on `summary`). Drop it, and surface the judge's reason instead so the suppression is
+    # observable.
+    title = None if result.content_safety_suppressed else title
+    summary = None if result.content_safety_suppressed else summary
     properties = {
         **_report_event_base(run),
         **_report_classification_props(result.report_title),
@@ -713,6 +733,8 @@ def _capture_report_edited(
         "updated_fields": result.updated_fields,
         "note_appended": result.note_appended,
         "reviewers_set": result.reviewers_set,
+        "content_safety_suppressed": result.content_safety_suppressed,
+        "safety_explanation": _clip(result.safety_explanation, _MAX_TELEMETRY_TEXT_LEN),
         "title": _clip(title, MAX_REPORT_TITLE_LENGTH),
         "summary": _clip(summary, _MAX_TELEMETRY_SUMMARY_LEN),
         "note": _clip(note, _MAX_TELEMETRY_TEXT_LEN),
@@ -996,8 +1018,19 @@ def _do_edit_report(
     # which report the edit targets.
     reviewers = _build_suggested_reviewers(team, suggested_reviewers, skill_name=run.skill_name)
 
-    updated_fields: list[str] = []
+    # Safety-judge the rewritten prose before persisting it — the same prompt-injection guard
+    # `emit_report` runs on authored content, which the edit path previously skipped entirely. An edit
+    # can target ANY inbox report (pipeline-authored included) and re-fire autostart, so an unsafe
+    # title/summary rewrite must never reach the inbox or the implementation agent. When unsafe the
+    # content write is dropped (the existing, already-judged prose stays); a note/reviewer-only edit
+    # supplies no prose, so it skips the judge. Judged inline via `async_to_sync` like emit's sync path.
+    content_safety: SafetyJudgment | None = None
     if title is not None or summary is not None:
+        content_safety = async_to_sync(judge_report_content_safety)(team_id=team.id, title=title, summary=summary)
+    content_suppressed = content_safety is not None and not content_safety.choice
+
+    updated_fields: list[str] = []
+    if (title is not None or summary is not None) and not content_suppressed:
         updated_fields = update_scout_report(
             team_id=team.id,
             report_id=report_id,
@@ -1042,11 +1075,12 @@ def _do_edit_report(
         },
     )
     # Resolve the report's effective title for the edited event's classification — the rewritten title
-    # when this edit set one, else the stored title (one indexed read; the edits above already proved
-    # the report exists for this team). Telemetry-only and best-effort: the edit has already committed,
-    # so a transient read failure here must not fail the call (or skip the tally below) — degrade to an
-    # unclassified event instead.
-    report_title: str | None = title
+    # only when this edit actually applied one (a safety-suppressed rewrite leaves the stored title in
+    # place), else the stored title (one indexed read; the edits above already proved the report exists
+    # for this team). Telemetry-only and best-effort: the edit has already committed, so a transient
+    # read failure here must not fail the call (or skip the tally below) — degrade to an unclassified
+    # event instead.
+    report_title: str | None = title if "title" in updated_fields else None
     if report_title is None:
         try:
             report_title = get_scout_report_title(team_id=team.id, report_id=report_id)
@@ -1061,6 +1095,8 @@ def _do_edit_report(
         note_appended=note_appended,
         reviewers_set=reviewers_set,
         report_title=report_title,
+        content_safety_suppressed=content_suppressed,
+        safety_explanation=content_safety.explanation if content_suppressed else None,
     )
     # Record the edit on the run tally only when something actually changed — a no-op edit (e.g. a
     # title rewrite to its current value) must not claim the run touched the report.
