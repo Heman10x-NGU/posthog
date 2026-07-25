@@ -66,7 +66,7 @@ Use **only** these `type` values — they are the complete supported set. An unk
 Discriminated on `config.type`:
 
 - `event` — `{ "type": "event", "filters": { "events": [{ "id": "<event>", "name": "<event>", "type": "events", "order": 0, "properties": [<cond>] }], "properties": [<cond>], "filter_test_accounts": false } }`. Fires on **every** matching occurrence. Throttle repeats with `trigger_masking` (dedup/sampling — not behavioral filtering).
-- `webhook` / `manual` / `tracking_pixel` — `{ "type": "webhook", "template_id": "<id>", "inputs": { ... } }`. Function-style triggers; discover the `template_id` and its inputs the same way as `function` nodes (see "Discovering function templates").
+- `webhook` / `manual` / `tracking_pixel` — these use a **fixed built-in source template**, not one you look up. `webhook` and `manual` need `"template_id": "template-source-webhook"`; `tracking_pixel` needs `"template_id": "template-source-webhook-pixel"`. These are `source_webhook` templates and are **not** in the destination catalog (`cdp-function-templates-list` is `type=destination`), so don't try to discover them there. Both require `inputs.event` and `inputs.distinct_id`, each wrapped in `{value: ...}`: `{ "type": "webhook", "template_id": "template-source-webhook", "inputs": { "event": { "value": "{request.body.event}" }, "distinct_id": { "value": "{request.body.distinct_id}" } } }` (a tracking pixel reads from `{request.query.ph_event}` / `{request.query.ph_distinct_id}` instead).
 - `batch` — `{ "type": "batch", "filters": { "properties": [<cond>] } }`. The audience: person-property conditions and/or cohort references. **No event/action filters** (silently dropped, so rejected). Does not fire on enable — dispatch a one-off broadcast with `workflows-run-batch`, or make it **recurring** with `workflows-schedule-create` (attaches an RRULE schedule; each firing re-broadcasts to this same `config.filters.properties` audience). A recurring workflow is a `batch` trigger plus a schedule — there is no separate "schedule" trigger type to author.
 
 ### Trigger masking (throttling an event trigger)
@@ -175,6 +175,7 @@ Must match `^\d*\.?\d+[dhm]$` — a number plus unit `m` | `h` | `d`. Examples: 
 - [ ] Every action `type` and `config` matches a row above (no types outside the supported set).
 - [ ] `on_error` is only `continue` or `abort`.
 - [ ] `function_email.template_id == "template-email"`, `function_sms.template_id == "template-twilio"`, `function_push.template_id == "template-native-push"`.
+- [ ] A `webhook` / `manual` trigger sets `template_id == "template-source-webhook"` (a `tracking_pixel` uses `"template-source-webhook-pixel"`) with `inputs.event` and `inputs.distinct_id` — these are built-in source templates, not catalog lookups.
 - [ ] Every non-exit node has an outgoing edge; `branch` edges have an `index` matching a condition.
 - [ ] Every `conditional_branch` / `wait_until_condition` condition is wrapped: `{filters: {properties: [...]}}`, not `{properties: [...]}`.
 - [ ] All durations match `^\d*\.?\d+[dhm]$` and dodge the silent per-unit clamp.
