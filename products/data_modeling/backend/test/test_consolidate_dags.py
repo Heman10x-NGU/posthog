@@ -297,6 +297,25 @@ class TestConsolidateDags(BaseTest):
         self.assertIn("edges to drop as redundant (only dropped nodes): 1", output)
         self.assertIn("edges to re-point: 1, edges to drop: 1", output)
 
+    def test_dag_default_cadence_seeds_a_moved_node_with_no_interval(self):
+        # A query only ever scheduled by its DAG's default cadence has no interval of its own. The
+        # finalize nulls every interval and then reconciles, so with no DAG-level fallback the moved
+        # node arrives with nothing declared, gets no effective cadence, and is dropped from every
+        # tier — it stops materializing with nothing left in Postgres or Temporal to show why.
+        target = DAG.get_or_create_default(self.team)
+        target.sync_frequency_interval = H6
+        target.save()
+        source = DAG.objects.create(team=self.team, name="posthog_team")
+        moved = self._query("only_in_source", "SELECT 1")  # no interval of its own
+        self._node(source, moved)
+
+        tier_id = tier_schedule_id(str(target.id), H6)
+        with _temporal_boundary(schedules_by_dag={str(target.id): [tier_id]}):
+            self._run(apply=True)
+
+        moved_node = Node.objects.get(dag=target, saved_query=moved)
+        self.assertEqual(get_declared_target(moved_node), H6)
+
     def test_verbose_lists_query_names(self):
         # --verbose is how an operator confirms *which* queries move before committing to --apply
         # on live data, so the per-name listing has to actually appear behind the flag.

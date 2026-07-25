@@ -21,8 +21,10 @@ from posthog.temporal.common.client import async_connect
 
 from products.data_modeling.backend.logic.tier_membership import (
     STALE_NEEDS_RECONCILE,
+    UNSUPPORTED_TARGET,
     LiveTier,
     classify_node,
+    dag_reconcile_would_refuse,
     expected_tier_by_node,
     format_interval,
     read_live_tiers,
@@ -49,7 +51,12 @@ class Command(BaseCommand):
         team_id: int = options["team_id"]
         dag_id: str | None = options["dag_id"]
 
-        nodes = self._resolve_nodes(team_id, options)
+        selector_given = any(options[key] for key in ("node_id", "saved_query_id", "name"))
+        nodes = self._resolve_nodes(team_id, options) if selector_given else []
+        # A selector that matched nothing is a typo, not a request to dump the whole DAG.
+        if selector_given and not nodes:
+            raise CommandError(f"No node in team {team_id} matches that selector.")
+
         if nodes:
             node_list = list(nodes)
             dag_ids = {str(node.dag_id) for node in nodes}
@@ -57,13 +64,19 @@ class Command(BaseCommand):
             node_list = self._dag_nodes(team_id, dag_id)
             dag_ids = {dag_id}
         else:
-            raise CommandError("No matching node — refine the selector, or pass --dag-id to inspect a whole DAG.")
+            raise CommandError("Pass --node-id, --saved-query-id or --name, or --dag-id to inspect a whole DAG.")
 
+        # Resolve every DAG against the team *before* touching Temporal: schedule ids and tier node
+        # counts are team data, and a --dag-id belonging to another team would otherwise print them.
         dags_by_id = {str(dag.id): dag for dag in DAG.objects.filter(team_id=team_id, id__in=dag_ids)}
+        unknown = dag_ids - set(dags_by_id)
+        if unknown:
+            raise CommandError(f"DAG(s) {', '.join(sorted(unknown))} do not belong to team {team_id}.")
 
         live_by_dag = self._read_live_tiers(dag_ids)
         # Compute each DAG's expected tiers once — the frequency graph is per-DAG, not per-node.
         expected_by_dag = {known_id: expected_tier_by_node(dag) for known_id, dag in dags_by_id.items()}
+        blocked_by_dag = {known_id: dag_reconcile_would_refuse(dag) for known_id, dag in dags_by_id.items()}
 
         statuses = []
         for node in node_list:
@@ -80,6 +93,7 @@ class Command(BaseCommand):
                     dag_name=dag.name,
                     live_tiers=live_by_dag.get(str(node.dag_id), []),
                     expected_interval=expected,
+                    reconcile_blocked=blocked_by_dag.get(str(node.dag_id), False),
                 )
             )
 
@@ -152,7 +166,9 @@ class Command(BaseCommand):
             expected = (
                 format_interval(status.expected_interval) if status.expected_interval is not None else "none (opt-out)"
             )
-            marker = " ⚠️" if status.verdict == STALE_NEEDS_RECONCILE else ""
+            marker = " ⚠️" if status.verdict in (STALE_NEEDS_RECONCILE, UNSUPPORTED_TARGET) else ""
+            if status.verdict == UNSUPPORTED_TARGET:
+                marker += " — reconcile would REFUSE this whole DAG; fix the non-bucket target first"
             self.stdout.write(
                 f"{status.name} [{status.node_type}] {status.node_id}\n"
                 f"    live tier: {live} | reconcile would schedule: {expected} | verdict: {status.verdict}{marker}"

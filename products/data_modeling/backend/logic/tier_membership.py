@@ -19,7 +19,11 @@ from temporalio.client import Client, ScheduleActionStartWorkflow, ScheduleListA
 from posthog.temporal.common.search_attributes import POSTHOG_DAG_ID_KEY
 
 from products.data_modeling.backend.logic.cohort_scheduling import bucket_into_cadence_tiers, is_tier_schedule_id
-from products.data_modeling.backend.logic.freshness import clamp_to_source_floor, compute_effective_cadences
+from products.data_modeling.backend.logic.freshness import (
+    SCHEDULABLE_BUCKETS,
+    clamp_to_source_floor,
+    compute_effective_cadences,
+)
 from products.data_modeling.backend.logic.node_frequency import build_frequency_graph
 from products.data_modeling.backend.models.dag import DAG
 from products.data_modeling.backend.schedule import DATA_MODELING_EXECUTE_DAG_WORKFLOW
@@ -45,6 +49,7 @@ class NodeScheduleStatus:
     live_intervals: list[int | None]  # tiers whose live node_ids include this node (None = whole-DAG)
     expected_interval: int | None  # what reconcile would put it on now (None = ride-downstream opt-out)
     verdict: str
+    dag_reconcile_blocked: bool = False  # a non-bucket tier anywhere in the DAG makes reconcile refuse it
 
 
 # Verdict values — a node's live scheduling vs what reconcile would currently schedule.
@@ -53,6 +58,9 @@ SCHEDULED_WRONG_TIER = "scheduled_wrong_tier"  # on a live tier, but at a differ
 STALE_NEEDS_RECONCILE = "stale_needs_reconcile"  # has a target but no live tier covers it — reconcile
 OVER_SCHEDULED = "over_scheduled"  # on a live tier but reconcile would drop it (no effective cadence)
 CORRECTLY_UNSCHEDULED = "correctly_unscheduled"  # no target and no live tier — the opt-out, working
+# Reconcile refuses the *whole DAG* when any desired tier is not a schedulable bucket, so this must
+# never be reported as stale_needs_reconcile: running reconcile would change nothing and raise.
+UNSUPPORTED_TARGET = "unsupported_target"
 
 
 def _interval_from_schedule_id(schedule_id: str) -> int | None:
@@ -107,6 +115,16 @@ async def read_live_tiers(temporal: Client, dag_id: str) -> list[LiveTier]:
     return tiers
 
 
+def _desired_tiers(dag: DAG) -> dict[timedelta, set[str]]:
+    """The tiers reconcile would want for this DAG: effective cadences → clamp to floor → buckets."""
+    graph = build_frequency_graph(dag)
+    effective = compute_effective_cadences(
+        nodes=graph.nodes, edges=graph.edges, declared_targets=graph.declared_targets
+    )
+    effective, _clamped = clamp_to_source_floor(effective, edges=graph.edges, source_intervals=graph.source_intervals)
+    return bucket_into_cadence_tiers(effective)
+
+
 def expected_tier_by_node(dag: DAG) -> dict[str, int]:
     """What cadence (seconds) reconcile would currently schedule each schedulable node on.
 
@@ -114,13 +132,21 @@ def expected_tier_by_node(dag: DAG) -> dict[str, int]:
     so a node absent from this map is one reconcile would leave unscheduled (the ride-downstream
     opt-out), not a bug.
     """
-    graph = build_frequency_graph(dag)
-    effective = compute_effective_cadences(
-        nodes=graph.nodes, edges=graph.edges, declared_targets=graph.declared_targets
-    )
-    effective, _clamped = clamp_to_source_floor(effective, edges=graph.edges, source_intervals=graph.source_intervals)
-    tiers = bucket_into_cadence_tiers(effective)
-    return {node_id: int(interval.total_seconds()) for interval, node_ids in tiers.items() for node_id in node_ids}
+    return {
+        node_id: int(interval.total_seconds())
+        for interval, node_ids in _desired_tiers(dag).items()
+        for node_id in node_ids
+    }
+
+
+def dag_reconcile_would_refuse(dag: DAG) -> bool:
+    """Whether reconcile would refuse this DAG outright because a desired tier is not a bucket.
+
+    `_apply_reconciliation` raises `UnsupportedFrequencyTargetError` for the *whole* DAG when any
+    desired tier falls outside `SCHEDULABLE_BUCKETS`, leaving every schedule untouched. Without
+    this, such a node reads as `stale_needs_reconcile` — advice that would raise rather than fix.
+    """
+    return any(interval not in SCHEDULABLE_BUCKETS for interval in _desired_tiers(dag))
 
 
 def classify_node(
@@ -132,6 +158,7 @@ def classify_node(
     dag_name: str,
     live_tiers: list[LiveTier],
     expected_interval: int | None,
+    reconcile_blocked: bool = False,
 ) -> NodeScheduleStatus:
     """Compare a node's live tier membership against what reconcile would schedule for it."""
     live_intervals = [
@@ -147,7 +174,9 @@ def classify_node(
     elif covered_live and expected_interval is None:
         verdict = OVER_SCHEDULED
     elif not covered_live and expected_interval is not None:
-        verdict = STALE_NEEDS_RECONCILE
+        # Reconcile is the remediation for stale_needs_reconcile, so only report it when reconcile
+        # would actually run. A blocked DAG needs its unschedulable target fixed first.
+        verdict = UNSUPPORTED_TARGET if reconcile_blocked else STALE_NEEDS_RECONCILE
     else:
         verdict = CORRECTLY_UNSCHEDULED
 
@@ -160,6 +189,7 @@ def classify_node(
         live_intervals=sorted(live_intervals, key=lambda i: (i is None, i or 0)),
         expected_interval=expected_interval,
         verdict=verdict,
+        dag_reconcile_blocked=reconcile_blocked,
     )
 
 

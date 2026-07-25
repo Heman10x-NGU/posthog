@@ -11,6 +11,7 @@ from products.data_modeling.backend.logic.tier_membership import (
     SCHEDULED,
     SCHEDULED_WRONG_TIER,
     STALE_NEEDS_RECONCILE,
+    UNSUPPORTED_TARGET,
     LiveTier,
     classify_node,
     read_live_tiers,
@@ -51,6 +52,23 @@ class TestClassifyNode:
             expected_interval=expected_interval,
         )
         assert status.verdict == expected_verdict
+
+    def test_blocked_dag_does_not_advise_a_reconcile_that_would_refuse(self):
+        # reconcile raises UnsupportedFrequencyTargetError for the WHOLE DAG when a desired tier is
+        # not a schedulable bucket, touching no schedule. Reporting stale_needs_reconcile there sends
+        # an operator to run a reconcile that fixes nothing and takes the rest of the DAG with it.
+        status = classify_node(
+            node_id="n",
+            name="a_view",
+            node_type="matview",
+            dag_id="dag",
+            dag_name="Default",
+            live_tiers=[],
+            expected_interval=86400,
+            reconcile_blocked=True,
+        )
+        assert status.verdict == UNSUPPORTED_TARGET
+        assert status.dag_reconcile_blocked is True
 
 
 class TestReadLiveTiers:

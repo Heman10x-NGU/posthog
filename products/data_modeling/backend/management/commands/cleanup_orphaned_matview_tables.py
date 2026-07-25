@@ -20,14 +20,41 @@ from typing import Any
 from django.core.management.base import BaseCommand, CommandParser
 from django.db.models import Q, QuerySet
 
+import structlog
+
 from products.data_modeling.backend.logic.saved_query_dag_sync import HasDependentsError, delete_node_from_dag
 from products.data_modeling.backend.models.datawarehouse_saved_query import DataWarehouseSavedQuery
 from products.data_modeling.backend.models.node import Node
 from products.data_tools.backend.facade.models import DataWarehouseJoin
 from products.warehouse_sources.backend.facade.models import DataWarehouseTable
 
+logger = structlog.get_logger(__name__)
+
 CLEANED = "cleaned"
 SKIPPED_DEPENDENTS = "skipped_has_live_dependents"
+SKIPPED_MANAGED = "skipped_managed_viewset"
+SKIPPED_ERROR = "skipped_error"
+
+
+def has_live_dependents(saved_query: DataWarehouseSavedQuery) -> bool:
+    """Whether any live saved query depends on *any* of this query's nodes.
+
+    `delete_node_from_dag` deletes every Node the query has, but the `HasDependentsError` guard it
+    relies on only inspects one arbitrary node (`get_dependent_saved_queries` does a `.first()`). A
+    query with nodes in several DAGs — the exact population `consolidate_dags` exists for — can
+    therefore pass that guard while a real dependent sits in another DAG, and the cascade would
+    delete its edge and revert the table underneath it. Check the full blast radius first.
+    """
+    nodes = Node.objects.filter(team_id=saved_query.team_id, saved_query=saved_query)
+    return (
+        Node.objects.filter(
+            team_id=saved_query.team_id,
+            incoming_edges__source__in=nodes,
+            saved_query__isnull=False,
+        )
+        .exclude(saved_query__deleted=True)
+        .exists()
+    )
 
 
 def find_half_deleted_matviews(team_id: int | None = None) -> QuerySet[DataWarehouseSavedQuery]:
@@ -38,24 +65,33 @@ def find_half_deleted_matviews(team_id: int | None = None) -> QuerySet[DataWareh
     and renames to POSTHOG_DELETED; a raw `deleted=True` sets neither), and it still has a `Node`
     and/or a live (`deleted=False`) backing table to clean up. The `deleted_name IS NULL` filter is
     what distinguishes these from properly-deleted queries that merely kept a ghost node — a separate,
-    far larger population this must not touch. Safety guard: a query whose table is *also* referenced
-    by a live saved query is excluded, so the cascade can never soft-delete a table something uses.
+    far larger population this must not touch. Managed-viewset rows are excluded because their
+    viewset owns their lifecycle. Safety guard: a query whose table is *also* referenced by a live
+    saved query is excluded, so the cascade can never soft-delete a table something uses.
+
+    Every query here is scoped by `--team-id` when given. The guard lookups have to be scoped too:
+    unscoped they read the whole fleet on a single-team run, and tables and nodes are team-owned so
+    another team's rows can never be the ones at risk.
     """
-    deleted = DataWarehouseSavedQuery.objects.filter(deleted=True, deleted_name__isnull=True)
+    deleted = DataWarehouseSavedQuery.objects.filter(
+        deleted=True, deleted_name__isnull=True, managed_viewset__isnull=True
+    )
+    live = DataWarehouseSavedQuery.objects.exclude(deleted=True)
+    nodes = Node.objects.filter(saved_query__deleted=True)
+    tables = DataWarehouseTable.objects.exclude(deleted=True)
     if team_id is not None:
         deleted = deleted.filter(team_id=team_id)
+        live = live.filter(team_id=team_id)
+        nodes = nodes.filter(team_id=team_id)
+        tables = tables.filter(team_id=team_id)
 
     # Tables still referenced by a live query must never be touched.
-    live_table_ids = set(
-        DataWarehouseSavedQuery.objects.exclude(deleted=True)
-        .filter(table_id__isnull=False)
-        .values_list("table_id", flat=True)
-    )
-    sq_ids_with_node = set(Node.objects.filter(saved_query__deleted=True).values_list("saved_query_id", flat=True))
+    live_table_ids = set(live.filter(table_id__isnull=False).values_list("table_id", flat=True))
+    sq_ids_with_node = set(nodes.values_list("saved_query_id", flat=True))
     live_table_id_set = set(
-        DataWarehouseTable.objects.exclude(deleted=True)
-        .filter(id__in=deleted.filter(table_id__isnull=False).values_list("table_id", flat=True))
-        .values_list("id", flat=True)
+        tables.filter(id__in=deleted.filter(table_id__isnull=False).values_list("table_id", flat=True)).values_list(
+            "id", flat=True
+        )
     )
 
     keep_ids: list[Any] = []
@@ -72,6 +108,14 @@ def find_half_deleted_matviews(team_id: int | None = None) -> QuerySet[DataWareh
 
 def cascade_delete(saved_query: DataWarehouseSavedQuery) -> str:
     """Run the parts of `delete_saved_query` that a bypassed soft-delete skipped."""
+    # `delete_saved_query` refuses these outright: the managed viewset owns the lifecycle and
+    # reconciles its own views, so tearing one down out-of-band leaves sync_views() to discover a
+    # view it believes it owns already gone.
+    if saved_query.managed_viewset is not None:
+        return SKIPPED_MANAGED
+    if has_live_dependents(saved_query):
+        return SKIPPED_DEPENDENTS
+
     try:
         delete_node_from_dag(saved_query)
     except HasDependentsError:
@@ -131,7 +175,21 @@ class Command(BaseCommand):
             self.stdout.write("\nDry-run only. Re-run with --apply to cascade.")
             return
 
-        outcomes: dict[str, int] = {CLEANED: 0, SKIPPED_DEPENDENTS: 0}
+        # Per-item isolation: a fleet-wide run must not lose the work it already did (or the record
+        # of what it did) because one query failed halfway down the list.
+        outcomes: dict[str, int] = {CLEANED: 0, SKIPPED_DEPENDENTS: 0, SKIPPED_MANAGED: 0, SKIPPED_ERROR: 0}
         for sq in saved_queries:
-            outcomes[cascade_delete(sq)] += 1
-        self.stdout.write(f"\nCleaned {outcomes[CLEANED]}; skipped (live dependents) {outcomes[SKIPPED_DEPENDENTS]}.")
+            try:
+                outcomes[cascade_delete(sq)] += 1
+            except Exception as e:
+                outcomes[SKIPPED_ERROR] += 1
+                self.stderr.write(f"  team {sq.team_id}  {sq.name}: {type(e).__name__}: {e}")
+                logger.exception(
+                    "cleanup_orphaned_matview_tables_failed", team_id=sq.team_id, saved_query_id=str(sq.id)
+                )
+        self.stdout.write(
+            f"\nCleaned {outcomes[CLEANED]}; skipped — live dependents {outcomes[SKIPPED_DEPENDENTS]}, "
+            f"managed viewset {outcomes[SKIPPED_MANAGED]}, errored {outcomes[SKIPPED_ERROR]}."
+        )
+        if outcomes[SKIPPED_ERROR]:
+            self.stdout.write("Re-run to retry the failures — the cascade is idempotent per query.")

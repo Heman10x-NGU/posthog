@@ -255,6 +255,9 @@ class Command(BaseCommand):
                 if saved_query is None:
                     continue
                 sq_id = str(saved_query.id)
+                # Only the explicitly declared target is carried across the move. Interval-derived
+                # intent is seeded later, in the finalize, and only when the target is tiered — a
+                # v1-only target keeps its intervals, so there is nothing to rescue there.
                 declared = get_declared_target(node)
                 if sq_id in target_sq_ids or sq_id in claimed:
                     drops.append(
@@ -274,6 +277,27 @@ class Command(BaseCommand):
                 )
             )
         return plans
+
+    def _source_floors(self, dag: DAG) -> dict[str, timedelta]:
+        graph = build_frequency_graph(dag)
+        return all_source_floors(graph.edges, graph.source_intervals)
+
+    def _cadence_intent(self, node: Node, dag: DAG, floors: dict[str, timedelta]) -> timedelta | None:
+        """A node's cadence intent, resolved in the same order as `seed_targets`.
+
+        The DAG-interval fallback matters because the finalize nulls every query interval before
+        reconciling: a query that was only ever scheduled by its DAG's default cadence would then
+        have no declared target and no interval, and `reconcile_dag_schedules` drops a node with no
+        effective cadence from every tier — it would stop materializing with nothing left to show why.
+        """
+        interval = None
+        if node.saved_query is not None and node.saved_query.sync_frequency_interval is not None:
+            interval = node.saved_query.sync_frequency_interval
+        elif dag.sync_frequency_interval is not None:
+            interval = dag.sync_frequency_interval
+        if interval is None:
+            return None
+        return normalize_seed_target(interval, floors.get(str(node.id), STREAMING))
 
     def _dependency_order(self, dag: DAG, node_ids: set[str]) -> list[str]:
         """Kahn's algorithm over the source DAG's edges restricted to the moved nodes: a moved
@@ -579,13 +603,11 @@ class Command(BaseCommand):
         overwriting) before the interval is nulled — persist_seed_targets/convert_dag_to_tiers in
         spirit, scoped to the target DAG and idempotent so crash-recovery re-runs converge.
         """
-        graph = build_frequency_graph(target)
-        floors = all_source_floors(graph.edges, graph.source_intervals)
+        floors = self._source_floors(target)
         for node in schedulable_nodes(target).select_related("saved_query"):
-            saved_query = node.saved_query
-            if saved_query is None or saved_query.sync_frequency_interval is None:
-                continue
             if get_declared_target(node) is not None:
                 continue
-            seed = normalize_seed_target(saved_query.sync_frequency_interval, floors.get(str(node.id), STREAMING))
+            seed = self._cadence_intent(node, target, floors)
+            if seed is None:
+                continue
             set_declared_target(node, seed)
