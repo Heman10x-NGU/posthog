@@ -1096,7 +1096,7 @@ def _do_edit_report(
         reviewers_set=reviewers_set,
         report_title=report_title,
         content_safety_suppressed=content_suppressed,
-        safety_explanation=content_safety.explanation if content_suppressed else None,
+        safety_explanation=content_safety.explanation if content_safety is not None and content_suppressed else None,
     )
     # Record the edit on the run tally only when something actually changed — a no-op edit (e.g. a
     # title rewrite to its current value) must not claim the run touched the report.
