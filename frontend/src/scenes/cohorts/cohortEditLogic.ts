@@ -391,6 +391,9 @@ export interface cohortEditLogicActions {
     setOuterGroupsType: (type: FilterLogicalOperator) => {
         type: FilterLogicalOperator
     }
+    setFilterTestAccounts: (filterTestAccounts: boolean) => {
+        filterTestAccounts: boolean
+    }
     setPollTimeout: (pollTimeout: number | null) => {
         pollTimeout: number | null
     }
@@ -528,6 +531,7 @@ export const cohortEditLogic = kea<cohortEditLogicType>([
         checkIfFinishedCalculating: (cohort: CohortType) => ({ cohort }),
 
         setOuterGroupsType: (type: FilterLogicalOperator) => ({ type }),
+        setFilterTestAccounts: (filterTestAccounts: boolean) => ({ filterTestAccounts }),
         setInnerGroupType: (type: FilterLogicalOperator, groupIndex: number) => ({ type, groupIndex }),
         duplicateFilter: (groupIndex: number, criteriaIndex?: number) => ({ groupIndex, criteriaIndex }),
         addFilter: (groupIndex?: number) => ({ groupIndex }),
@@ -557,10 +561,18 @@ export const cohortEditLogic = kea<cohortEditLogicType>([
                 setOuterGroupsType: (state, { type }) => ({
                     ...state,
                     filters: {
+                        ...state.filters,
                         properties: {
                             ...state.filters.properties,
                             type,
                         },
+                    },
+                }),
+                setFilterTestAccounts: (state, { filterTestAccounts }) => ({
+                    ...state,
+                    filters: {
+                        ...state.filters,
+                        filterTestAccounts,
                     },
                 }),
                 setInnerGroupType: (state, { type, groupIndex }) =>
